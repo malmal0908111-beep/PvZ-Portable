@@ -33,6 +33,7 @@
 #include "widget/DialogListener.h"
 #include "misc/Buffer.h"
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <time.h>
 #include <set>
@@ -97,7 +98,6 @@ enum
 	CURSOR_SIZEWE,
 	CURSOR_WAIT,
 	CURSOR_NONE,
-	CURSOR_CUSTOM,
 	NUM_CURSORS
 };
 
@@ -203,7 +203,6 @@ public:
 	bool					mReadFromRegistry;
 	std::string				mRegisterLink;
 	std::string				mProductVersion;
-	Image*					mCursorImages[NUM_CURSORS];
 	bool					mIsOpeningURL;
 	bool					mShutdownOnURLOpen;
 	std::string				mOpeningURL;
@@ -240,9 +239,11 @@ public:
 
 	int						mCursorNum;
 	SDL_Cursor*				mSysCursors[NUM_CURSORS];
-	SDL_Cursor*				mCustomCursor;
-	Image*					mCustomCursorImage;
-	int						mCustomCursorImageNum;
+	bool					mGameCursorPref;
+	std::optional<bool>		mGameCursorOverride; // -gamecursor or demo-viewer Alt+C, never persisted
+	bool					mGamepadCursorActive;
+	float					mGameCursorX;
+	float					mGameCursorY;
 	std::atomic<_Font*>		mDefaultFont = nullptr; // app-injected fallback for widgets without an explicit font
 	WidgetSafeDeleteList	mSafeDeleteList;
 	bool					mMouseIn;
@@ -261,9 +262,6 @@ public:
 	bool					mYieldMainThread;
 	std::atomic<bool>		mLoadingFailed;
 	bool					mCursorThreadRunning;
-	bool					mSysCursor;
-	bool					mCustomCursorsEnabled;
-	bool					mCustomCursorDirty;
 	bool					mLastShutdownWasGraceful;
 	bool					mIsWideWindow;
 	bool					mWriteToSexyCache;
@@ -334,7 +332,8 @@ protected:
 	virtual bool			DoUpdateFrames();
 	virtual void			MakeWindow();
 	virtual void			EnforceCursor();
-	void					ResetCustomCursorCache();
+	void					ApplyGameCursor();
+	void					RequestCursorRedraw();
 	virtual void			ReInitImages();
 	virtual void			DeleteNativeImageData();
 	virtual void			DeleteExtraImageData();
@@ -457,7 +456,12 @@ public:
 
 	void					SetCursor(int theCursorNum);
 	int						GetCursor();
-	void					EnableCustomCursors(bool enabled);
+	bool					UseGameDrawnCursor() const { return mGamepadCursorActive || mGameCursorOverride.value_or(mPlayingDemoBuffer || mGameCursorPref); }
+	bool					IsGameCursorVisible() const { return !mSEHOccured && mCursorNum != CURSOR_NONE && (mMouseIn || mGamepadCursorActive) && UseGameDrawnCursor(); }
+	void					ToggleGameDrawnCursor();
+	void					ToggleDemoCursor();
+	void					MoveGameCursor(float theX, float theY);
+	void					SetGamepadCursorActive(bool theActive);
 	virtual MemoryImage*	GetImage(const std::string& theFileName, bool commitBits = true, uint32_t theAlphaComposeColor = 0xFFFFFF);
 	virtual SharedImageRef	SetSharedImage(const std::string& theFileName, const std::string& theVariant, MemoryImage* theImage, bool* isNew);
 	virtual SharedImageRef	GetSharedImage(const std::string& theFileName, const std::string& theVariant = "", bool* isNew = nullptr, uint32_t theAlphaComposeColor = 0xFFFFFF);
@@ -467,7 +471,6 @@ public:
 	void					PrecacheAdditive(MemoryImage* theImage);
 	void					PrecacheAlpha(MemoryImage* theImage);
 	void					PrecacheNative(MemoryImage* theImage);
-	void					SetCursorImage(int theCursorNum, Image* theImage);
 
 	MemoryImage*			CreateCrossfadeImage(Image* theImage1, const Rect& theRect1, Image* theImage2, const Rect& theRect2, double theFadeFactor);
 	void					ColorizeImage(Image* theImage, const Color& theColor);
@@ -510,6 +513,7 @@ public:
 	virtual bool			DebugKeyDown(int theKey);
 	virtual void			CloseRequestAsync();
 	void					InitInput();
+	void					CloseInput();
 	bool					StartTextInput(std::string& theInput); // set theInput and return true if using soft keyboard capability and user pressed OK (e.g. Switch libnx swkbd)
 	void					StopTextInput();
 	void					SetTextInputRect(const Rect& theRect); // caret rect in logical coords; anchors the IME UI (candidate window, keyboard pan)

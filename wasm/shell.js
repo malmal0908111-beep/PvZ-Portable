@@ -553,7 +553,7 @@ async function bootEmbeddedFrame() {
     // SDL3 Emscripten only tracks modifier key events, not KeyboardEvent flags; keep browser/OS shortcuts out of replay controls.
     window.addEventListener('keydown', e => {
         if (activeSession && !activeSession.ended && activeSession.mode === 'replay' &&
-            e.key !== 'Alt' && (e.ctrlKey || e.metaKey || (e.altKey && e.key !== 'Enter'))) {
+            e.key !== 'Alt' && (e.ctrlKey || e.metaKey || (e.altKey && e.key !== 'Enter' && e.code !== 'KeyC'))) {
             e.stopImmediatePropagation();
         }
     }, true);

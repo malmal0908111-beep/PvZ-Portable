@@ -37,6 +37,7 @@
 #include <cstring>
 #include <chrono>
 #include <charconv>
+#include <cmath>
 #include <filesystem>
 #include <memory>
 #include <system_error>
@@ -120,35 +121,9 @@ static SDL_SystemCursor CursorNumToSystemCursor(int theCursorNum)
 		case CURSOR_DRAGGING:
 		case CURSOR_POINTER:
 		case CURSOR_NONE:
-		case CURSOR_CUSTOM:
 		default:
 			return SDL_SYSTEM_CURSOR_DEFAULT;
 	}
-}
-
-static SDL_Cursor* CreateCursorFromMemoryImage(MemoryImage* theImage)
-{
-	if (theImage == nullptr)
-		return nullptr;
-
-	const int aWidth = theImage->GetWidth();
-	const int aHeight = theImage->GetHeight();
-	uint32_t* aBits = theImage->GetBits();
-	if (aBits == nullptr || aWidth <= 0 || aHeight <= 0)
-		return nullptr;
-
-	SDL_Surface* aSurface = SDL_CreateSurfaceFrom(
-		aWidth,
-		aHeight,
-		SDL_PIXELFORMAT_BGRA32,
-		aBits,
-		aWidth * static_cast<int>(sizeof(uint32_t)));
-	if (aSurface == nullptr)
-		return nullptr;
-
-	SDL_Cursor* aCursor = SDL_CreateColorCursor(aSurface, 0, 0);
-	SDL_DestroySurface(aSurface);
-	return aCursor;
 }
 
 #ifdef __EMSCRIPTEN__
@@ -228,10 +203,11 @@ SexyAppBase::SexyAppBase()
 	mIsDrawing = false;
 	mLastTimeCheck = 0;
 	mUpdateMultiplier = 1;
-	mCustomCursor = nullptr;
-	mCustomCursorImage = nullptr;
-	mCustomCursorImageNum = -1;
 	mCursorNum = CURSOR_POINTER;
+	mGameCursorPref = false;
+	mGamepadCursorActive = false;
+	mGameCursorX = 0.0f;
+	mGameCursorY = 0.0f;
 	mMouseIn = false;
 	mRunning = false;
 	mActive = true;
@@ -250,7 +226,6 @@ SexyAppBase::SexyAppBase()
 	mCompletedLoadingThreadTasks = 0;
 	mLastDrawTick = static_cast<uint32_t>(SDL_GetTicks());
 	mNextDrawTick = static_cast<uint32_t>(SDL_GetTicks());
-	mSysCursor = true;
 #if defined(SDL_PLATFORM_IOS) || (defined(__ANDROID__) && !defined(__TERMUX__)) || defined(__SWITCH__)
 	mForceFullscreen = true;
 #else
@@ -258,8 +233,6 @@ SexyAppBase::SexyAppBase()
 #endif
 	mForceWindowed = false;
 	mHasFocus = true;
-	mCustomCursorsEnabled = false;
-	mCustomCursorDirty = false;
 	mIsOpeningURL = false;
 	mInitialized = false;
 	mLastShutdownWasGraceful = true;
@@ -305,10 +278,7 @@ SexyAppBase::SexyAppBase()
 	int i;
 
 	for (i = 0; i < NUM_CURSORS; i++)
-	{
-		mCursorImages[i] = nullptr;
 		mSysCursors[i] = nullptr;
-	}
 
 	for (i = 0; i < 256; i++)
 		mAdd8BitMaxTable[i] = i;
@@ -385,8 +355,6 @@ SexyAppBase::~SexyAppBase()
 		delete aSharedImage->mImage;
 		mSharedImageMap.erase(aSharedImageItr++);
 	}
-
-	ResetCustomCursorCache();
 
 	for (int aCursorIdx = 0; aCursorIdx < NUM_CURSORS; aCursorIdx++)
 	{
@@ -824,19 +792,6 @@ void SexyAppBase::WaitForLoadingThread()
 		mLoadingThread.join();
 }
 
-void SexyAppBase::SetCursorImage(int theCursorNum, Image* theImage)
-{
-	if ((theCursorNum >= 0) && (theCursorNum < NUM_CURSORS))
-	{
-		if (mCustomCursorImageNum == theCursorNum && mCursorImages[theCursorNum] != theImage)
-			ResetCustomCursorCache();
-
-		mCursorImages[theCursorNum] = theImage;
-		EnforceCursor();
-	}
-}
-
-
 double SexyAppBase::GetLoadingThreadProgress()
 {
 	if (mLoaded)
@@ -929,7 +884,7 @@ void SexyAppBase::WriteToRegistry()
 	RegistryWriteInteger("ScreenMode", mIsWindowed ? 0 : 1);
 	RegistryWriteInteger("PreferredX", mPreferredX);
 	RegistryWriteInteger("PreferredY", mPreferredY);
-	RegistryWriteInteger("CustomCursors", mCustomCursorsEnabled ? 1 : 0);
+	RegistryWriteInteger("CustomCursors", mGameCursorPref ? 1 : 0);
 	RegistryWriteInteger("InProgress", 0);
 }
 
@@ -1107,8 +1062,8 @@ void SexyAppBase::ReadFromRegistry()
 	RegistryReadInteger("PreferredX", &mPreferredX);
 	RegistryReadInteger("PreferredY", &mPreferredY);
 
-	if (RegistryReadInteger("CustomCursors", &anInt))
-		EnableCustomCursors(anInt != 0);
+	if (RegistryReadInteger("CustomCursors", &anInt)) // recorded in .dmo streams, keep reading in sync
+		mGameCursorPref = anInt != 0;
 
 	if (RegistryReadInteger("InProgress", &anInt))
 		mLastShutdownWasGraceful = anInt == 0;
@@ -1271,6 +1226,7 @@ void SexyAppBase::Shutdown()
 
 		mExitToTop = true;
 		mShutdown = true;
+		CloseInput();
 		ShutdownHook();
 
 		if (mPlayingDemoBuffer)
@@ -1402,6 +1358,9 @@ void SexyAppBase::Redraw(Rect* theClipRect)
 	if (gScreenSaverActive)
 		return;
 
+	if (IsGameCursorVisible())
+		mGLInterface->DrawCursor(mCursorNum, mGameCursorX, mGameCursorY);
+
 	mGLInterface->Redraw(theClipRect);
 }
 
@@ -1429,7 +1388,7 @@ bool SexyAppBase::DrawDirtyStuff()
 	bool drewScreen = mWidgetManager->DrawScreen();
 	mIsDrawing = false;
 
-	if ((drewScreen || (aStartTime - mLastDrawTick >= 1000) || (mCustomCursorDirty)) &&
+	if ((drewScreen || (aStartTime - mLastDrawTick >= 1000)) &&
 		(static_cast<int>(aStartTime - mNextDrawTick) >= 0))
 	{
 		mDrawCount++;
@@ -1463,7 +1422,6 @@ bool SexyAppBase::DrawDirtyStuff()
 			mNextDrawTick = aEndTime;
 
 		mHasPendingDraw = false;
-		mCustomCursorDirty = false;
 
 		return true;
 	}
@@ -1670,6 +1628,8 @@ void SexyAppBase::ProcessDemo()
 							mLastDemoMouseX += aDeltaX;
 							mLastDemoMouseY += aDeltaY;
 
+							if (aDeltaX != 0 || aDeltaY != 0)
+								MoveGameCursor(static_cast<float>(mLastDemoMouseX), static_cast<float>(mLastDemoMouseY));
 							mWidgetManager->MouseMove(mLastDemoMouseX, mLastDemoMouseY);
 						}
 						break;
@@ -1695,6 +1655,7 @@ void SexyAppBase::ProcessDemo()
 							mLastDemoMouseX = mDemoBuffer.ReadNumBits(12, false);
 							mLastDemoMouseY = mDemoBuffer.ReadNumBits(12, false);
 
+							MoveGameCursor(static_cast<float>(mLastDemoMouseX), static_cast<float>(mLastDemoMouseY));
 							mWidgetManager->MouseMove(mLastDemoMouseX, mLastDemoMouseY);
 						}
 						break;
@@ -1769,12 +1730,14 @@ void SexyAppBase::ProcessDemo()
 						break;
 					case DEMO_MOUSE_ENTER:
 						mMouseIn = true;
-						EnforceCursor();
+						if (IsGameCursorVisible())
+							RequestCursorRedraw();
 						break;
 					case DEMO_MOUSE_EXIT:
 						mWidgetManager->MouseExit(mLastDemoMouseX, mLastDemoMouseY);
 						mMouseIn = false;
-						EnforceCursor();
+						if (UseGameDrawnCursor())
+							RequestCursorRedraw();
 						break;
 					case DEMO_LOADING_COMPLETE:
 						mDemoLoadingComplete = true;
@@ -2001,20 +1964,14 @@ void SexyAppBase::SetAlphaDisabled(bool isDisabled)
 	}
 }
 
-void SexyAppBase::ResetCustomCursorCache()
-{
-	if (mCustomCursor != nullptr)
-	{
-		SDL_DestroyCursor(mCustomCursor);
-		mCustomCursor = nullptr;
-	}
-
-	mCustomCursorImage = nullptr;
-	mCustomCursorImageNum = -1;
-}
-
 void SexyAppBase::EnforceCursor()
 {
+	if (!mSEHOccured && UseGameDrawnCursor())
+	{
+		SDL_HideCursor();
+		return;
+	}
+
 	int aCursorNum = mSEHOccured ? CURSOR_POINTER : mCursorNum;
 	if (aCursorNum < 0 || aCursorNum >= NUM_CURSORS)
 		aCursorNum = CURSOR_POINTER;
@@ -2025,45 +1982,11 @@ void SexyAppBase::EnforceCursor()
 		return;
 	}
 
-	SDL_Cursor* aCursor = nullptr;
+	SDL_Cursor*& aCachedCursor = mSysCursors[aCursorNum];
+	if (aCachedCursor == nullptr)
+		aCachedCursor = SDL_CreateSystemCursor(CursorNumToSystemCursor(aCursorNum));
 
-	if (mCustomCursorsEnabled && mCursorImages[aCursorNum] != nullptr)
-	{
-		Image* aCursorImage = mCursorImages[aCursorNum];
-		MemoryImage* aMemoryImage = dynamic_cast<MemoryImage*>(aCursorImage);
-		if (aMemoryImage != nullptr)
-		{
-			if (mCustomCursor != nullptr && mCustomCursorImage == aCursorImage && mCustomCursorImageNum == aCursorNum)
-			{
-				aCursor = mCustomCursor;
-			}
-			else
-			{
-				SDL_Cursor* aNewCursor = CreateCursorFromMemoryImage(aMemoryImage);
-				if (aNewCursor != nullptr)
-				{
-					ResetCustomCursorCache();
-
-					mCustomCursor = aNewCursor;
-					mCustomCursorImage = aCursorImage;
-					mCustomCursorImageNum = aCursorNum;
-					aCursor = mCustomCursor;
-				}
-			}
-		}
-	}
-
-	if (aCursor == nullptr)
-	{
-		SDL_Cursor*& aCachedCursor = mSysCursors[aCursorNum];
-		if (aCachedCursor == nullptr)
-			aCachedCursor = SDL_CreateSystemCursor(CursorNumToSystemCursor(aCursorNum));
-
-		aCursor = aCachedCursor;
-		if (aCursor == nullptr)
-			aCursor = SDL_GetDefaultCursor();
-	}
-
+	SDL_Cursor* aCursor = aCachedCursor != nullptr ? aCachedCursor : SDL_GetDefaultCursor();
 	if (aCursor != nullptr)
 		SDL_SetCursor(aCursor);
 
@@ -2791,6 +2714,10 @@ void SexyAppBase::HandleCmdLineParam(std::string_view theParamName, std::string_
 	{
 		mIsScreenSaver = true;
 	}
+	else if (theParamName == "-gamecursor")
+	{
+		mGameCursorOverride = theParamValue.empty() || theParamValue == "1" || theParamValue == "true" || theParamValue == "on";
+	}
 	else if (theParamName == "-resdir")
 	{
 		mResourceDir = std::string(theParamValue);
@@ -3014,8 +2941,11 @@ std::string	SexyAppBase::GetClipboard()
 
 void SexyAppBase::SetCursor(int theCursorNum)
 {
+	const bool aChanged = mCursorNum != theCursorNum;
 	mCursorNum = theCursorNum;
 	EnforceCursor();
+	if (aChanged && UseGameDrawnCursor())
+		RequestCursorRedraw();
 }
 
 int SexyAppBase::GetCursor()
@@ -3023,19 +2953,75 @@ int SexyAppBase::GetCursor()
 	return mCursorNum;
 }
 
-void SexyAppBase::EnableCustomCursors(bool enabled)
+void SexyAppBase::ApplyGameCursor()
 {
-	if (mCustomCursorsEnabled == enabled)
-	{
-		EnforceCursor();
-		return;
-	}
-
-	mCustomCursorsEnabled = enabled;
-	if (!enabled)
-		ResetCustomCursorCache();
-
 	EnforceCursor();
+	RequestCursorRedraw();
+}
+
+void SexyAppBase::RequestCursorRedraw()
+{
+	if (mWidgetManager != nullptr)
+	{
+		// DrawScreen checks only top-level widgets; DrawAll redraws all visible children
+		for (Widget* aWidget : mWidgetManager->mWidgets)
+			aWidget->mDirty = true;
+		mHasPendingDraw = true;
+	}
+}
+
+void SexyAppBase::MoveGameCursor(float theX, float theY)
+{
+	const bool aMoved =
+		static_cast<int>(std::floor(mGameCursorX)) != static_cast<int>(std::floor(theX)) ||
+		static_cast<int>(std::floor(mGameCursorY)) != static_cast<int>(std::floor(theY));
+	mGameCursorX = theX;
+	mGameCursorY = theY;
+	if (aMoved && IsGameCursorVisible())
+		RequestCursorRedraw();
+}
+
+static void SyncGameCursorToMouse(SexyAppBase* theApp)
+{
+	if (!theApp->mMouseIn || theApp->mWidgetManager == nullptr)
+		return;
+
+	float aX, aY;
+	SDL_GetMouseState(&aX, &aY);
+	int aLogicalX = static_cast<int>(aX), aLogicalY = static_cast<int>(aY);
+	theApp->mWidgetManager->RemapMouse(aLogicalX, aLogicalY);
+	theApp->mGameCursorX = static_cast<float>(aLogicalX);
+	theApp->mGameCursorY = static_cast<float>(aLogicalY);
+}
+
+void SexyAppBase::SetGamepadCursorActive(bool theActive)
+{
+	if (mGamepadCursorActive == theActive)
+		return;
+
+	mGamepadCursorActive = theActive;
+	if (theActive)
+	{
+		SyncGameCursorToMouse(this);
+		mGameCursorX = std::clamp(mGameCursorX, 0.0f, static_cast<float>(mWidth - 1));
+		mGameCursorY = std::clamp(mGameCursorY, 0.0f, static_cast<float>(mHeight - 1));
+	}
+	ApplyGameCursor();
+}
+
+void SexyAppBase::ToggleGameDrawnCursor()
+{
+	mGameCursorPref = !mGameCursorOverride.value_or(mGameCursorPref);
+	mGameCursorOverride.reset();
+	if (UseGameDrawnCursor() && !mGamepadCursorActive)
+		SyncGameCursorToMouse(this);
+	ApplyGameCursor();
+}
+
+void SexyAppBase::ToggleDemoCursor()
+{
+	mGameCursorOverride = !UseGameDrawnCursor();
+	ApplyGameCursor();
 }
 
 Sexy::MemoryImage* SexyAppBase::GetImage(const std::string& theFileName, bool commitBits, uint32_t theAlphaComposeColor)

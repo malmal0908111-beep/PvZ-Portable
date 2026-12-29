@@ -23,6 +23,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
 
 #include "SexyAppBase.h"
 #include "graphics/GLInterface.h"
@@ -175,8 +179,21 @@ EM_JS(int, WasmHasSoftKeyboardEvents, (), {
 
 using namespace Sexy;
 
+namespace
+{
+
+constexpr float kStickDeadzone = 0.25f;
+constexpr float kStickActivate = 0.5f;
+constexpr float kCursorMinSpeed = 140.0f;
+constexpr float kCursorMaxSpeed = 760.0f;
+constexpr float kDPadMagnitude = 0.75f;
+constexpr float kPrecisionScale = 0.35f;
+constexpr Sint16 kTriggerPressThreshold = 16384;
+constexpr Sint16 kTriggerReleaseThreshold = 8192;
+constexpr Sint16 kPrecisionThreshold = 16384;
+
 // Map SDL_Keycode to internal KeyCode (Windows VK-compatible).
-static KeyCode SDLKeyToKeyCode(SDL_Keycode theSDLKey)
+KeyCode SDLKeyToKeyCode(SDL_Keycode theSDLKey)
 {
 	if (theSDLKey >= SDLK_A && theSDLKey <= SDLK_Z)
 		return static_cast<KeyCode>(theSDLKey - SDLK_A + 'A');
@@ -252,7 +269,7 @@ static KeyCode SDLKeyToKeyCode(SDL_Keycode theSDLKey)
 }
 
 // Synthesize a minimal ASCII char stream from keydown so legacy KeyChar hotkeys still work.
-static bool SDLSynthesizeAsciiCharFromKeyDown(const SDL_KeyboardEvent& theEvent, char& theChar)
+bool SDLSynthesizeAsciiCharFromKeyDown(const SDL_KeyboardEvent& theEvent, char& theChar)
 {
 	theChar = 0;
 
@@ -329,12 +346,34 @@ static bool SDLSynthesizeAsciiCharFromKeyDown(const SDL_KeyboardEvent& theEvent,
 	}
 }
 
-void SexyAppBase::InitInput()
+bool IsCursorToggleShortcut(const SDL_KeyboardEvent& theEvent)
 {
-	SDL_Init(SDL_INIT_EVENTS);
+#ifndef __ANDROID__
+	return !theEvent.repeat && theEvent.key == SDLK_C &&
+		(theEvent.mod & SDL_KMOD_ALT) && !(theEvent.mod & SDL_KMOD_CTRL);
+#else
+	return false;
+#endif
 }
 
-static void RecordDemoMousePosition(SexyAppBase* theApp, int theX, int theY)
+bool IsAltEnterShortcut(SexyAppBase* theApp, const SDL_KeyboardEvent& theEvent)
+{
+	return theApp->mAllowAltEnter && !theEvent.repeat &&
+		(theEvent.key == SDLK_RETURN || theEvent.key == SDLK_KP_ENTER) &&
+		(theEvent.mod & SDL_KMOD_ALT);
+}
+
+void WriteDemoMouseEnter(SexyAppBase* theApp)
+{
+	if (!theApp->mMouseIn)
+	{
+		theApp->WriteDemoTimingBlock();
+		theApp->mDemoBuffer.WriteNumBits(0, 1);
+		theApp->mDemoBuffer.WriteNumBits(DEMO_MOUSE_ENTER, 5);
+	}
+}
+
+void RecordDemoMousePosition(SexyAppBase* theApp, int theX, int theY)
 {
 	// stream coords are unsigned 12-bit; wrap so out-of-bounds clicks stay out of bounds
 	theX &= 4095;
@@ -367,8 +406,108 @@ static void RecordDemoMousePosition(SexyAppBase* theApp, int theX, int theY)
 	theApp->mLastDemoMouseY = theY;
 }
 
-// Records input events into the demo stream, mirroring the formats read by ProcessDemo
-static void RecordDemoEvent(SexyAppBase* theApp, const SDL_Event& theEvent)
+void DispatchMouseMove(SexyAppBase* theApp, int theX, int theY)
+{
+	if (theApp->mRecordingDemoBuffer && !theApp->mShutdown)
+	{
+		RecordDemoMousePosition(theApp, theX, theY);
+		WriteDemoMouseEnter(theApp);
+	}
+	theApp->mMouseIn = true;
+	theApp->mLastUserInputTick = theApp->mLastTimerTime;
+	theApp->mWidgetManager->MouseMove(theX, theY);
+}
+
+void RecordDemoMouseButton(SexyAppBase* theApp, int theX, int theY, int theBtn, bool theDown)
+{
+	RecordDemoMousePosition(theApp, theX, theY);
+	theApp->WriteDemoTimingBlock();
+	theApp->mDemoBuffer.WriteNumBits(1, 1);
+	theApp->mDemoBuffer.WriteNumBits(1, 1);
+	theApp->mDemoBuffer.WriteNumBits(theDown ? 1 : 0, 1);
+	theApp->mDemoBuffer.WriteNumBits(theBtn, 3);
+	WriteDemoMouseEnter(theApp);
+}
+
+void ReleaseMouseButton(SexyAppBase* theApp, int theX, int theY, int theBtn)
+{
+	if (theApp->mRecordingDemoBuffer && !theApp->mShutdown)
+		RecordDemoMouseButton(theApp, theX, theY, theBtn, false);
+	theApp->mWidgetManager->MouseUp(theX, theY, theBtn);
+}
+
+void DispatchMouseButton(SexyAppBase* theApp, int theX, int theY, int theBtn, bool theDown)
+{
+	if (theApp->mRecordingDemoBuffer && !theApp->mShutdown)
+		RecordDemoMouseButton(theApp, theX, theY, theBtn, theDown);
+	theApp->mMouseIn = true;
+	theApp->mLastUserInputTick = theApp->mLastTimerTime;
+	theApp->mWidgetManager->MouseMove(theX, theY);
+	if (theDown)
+		theApp->mWidgetManager->MouseDown(theX, theY, theBtn);
+	else
+		theApp->mWidgetManager->MouseUp(theX, theY, theBtn);
+}
+
+void DispatchMouseWheel(SexyAppBase* theApp, int theDelta)
+{
+	if (theApp->mRecordingDemoBuffer && !theApp->mShutdown)
+	{
+		theApp->WriteDemoTimingBlock();
+		theApp->mDemoBuffer.WriteNumBits(0, 1);
+		theApp->mDemoBuffer.WriteNumBits(DEMO_MOUSE_WHEEL, 5);
+		theApp->mDemoBuffer.WriteNumBits(std::clamp(theDelta, -128, 127), 8);
+	}
+	theApp->mLastUserInputTick = theApp->mLastTimerTime;
+	theApp->mWidgetManager->MouseWheel(theDelta);
+}
+
+void DispatchKey(SexyAppBase* theApp, KeyCode theKey, bool theDown)
+{
+	if (theApp->mRecordingDemoBuffer && !theApp->mShutdown)
+	{
+		theApp->WriteDemoTimingBlock();
+		theApp->mDemoBuffer.WriteNumBits(0, 1);
+		theApp->mDemoBuffer.WriteNumBits(theDown ? DEMO_KEY_DOWN : DEMO_KEY_UP, 5);
+		theApp->mDemoBuffer.WriteNumBits(static_cast<int>(theKey), 8);
+	}
+	theApp->mLastUserInputTick = theApp->mLastTimerTime;
+	if (theDown)
+		theApp->mWidgetManager->KeyDown(theKey);
+	else
+		theApp->mWidgetManager->KeyUp(theKey);
+}
+
+void DispatchKeyChar(SexyAppBase* theApp, char theChar)
+{
+	if (theApp->mRecordingDemoBuffer && !theApp->mShutdown)
+	{
+		theApp->WriteDemoTimingBlock();
+		theApp->mDemoBuffer.WriteNumBits(0, 1);
+		theApp->mDemoBuffer.WriteNumBits(DEMO_KEY_CHAR, 5);
+		theApp->mDemoBuffer.WriteNumBits(0, 1);
+		theApp->mDemoBuffer.WriteNumBits(theChar, 8);
+	}
+	theApp->mWidgetManager->KeyChar(theChar);
+}
+
+void DispatchKeyText(SexyAppBase* theApp, const std::string& theText)
+{
+	if (theText.empty())
+		return;
+	if (theApp->mRecordingDemoBuffer && !theApp->mShutdown)
+	{
+		theApp->WriteDemoTimingBlock();
+		theApp->mDemoBuffer.WriteNumBits(0, 1);
+		theApp->mDemoBuffer.WriteNumBits(DEMO_KEY_TEXT, 5);
+		theApp->mDemoBuffer.WriteString(theText);
+	}
+	theApp->mLastUserInputTick = theApp->mLastTimerTime;
+	theApp->mWidgetManager->KeyText(theText);
+}
+
+// Window/lifecycle events are recorded ahead of dispatch; widget input is recorded by Dispatch* above.
+void RecordDemoWindowEvent(SexyAppBase* theApp, const SDL_Event& theEvent)
 {
 	switch (theEvent.type)
 	{
@@ -399,7 +538,7 @@ static void RecordDemoEvent(SexyAppBase* theApp, const SDL_Event& theEvent)
 		case SDL_EVENT_WINDOW_MOUSE_ENTER:
 		case SDL_EVENT_WINDOW_MOUSE_LEAVE:
 		{
-			bool aMouseIn = theEvent.type == SDL_EVENT_WINDOW_MOUSE_ENTER;
+			const bool aMouseIn = theEvent.type == SDL_EVENT_WINDOW_MOUSE_ENTER;
 			if (theApp->mMouseIn != aMouseIn)
 			{
 				theApp->WriteDemoTimingBlock();
@@ -408,92 +547,243 @@ static void RecordDemoEvent(SexyAppBase* theApp, const SDL_Event& theEvent)
 			}
 			break;
 		}
-
-		case SDL_EVENT_MOUSE_MOTION:
-		case SDL_EVENT_MOUSE_BUTTON_DOWN:
-		case SDL_EVENT_MOUSE_BUTTON_UP:
-		{
-			int x = static_cast<int>((theEvent.type == SDL_EVENT_MOUSE_MOTION) ? theEvent.motion.x : theEvent.button.x);
-			int y = static_cast<int>((theEvent.type == SDL_EVENT_MOUSE_MOTION) ? theEvent.motion.y : theEvent.button.y);
-			theApp->mWidgetManager->RemapMouse(x, y);
-
-			RecordDemoMousePosition(theApp, x, y);
-
-			if (theEvent.type != SDL_EVENT_MOUSE_MOTION)
-			{
-				bool down = theEvent.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
-				int aBtnNum =
-					(theEvent.button.button == SDL_BUTTON_LEFT) ? 1 :
-					(theEvent.button.button == SDL_BUTTON_RIGHT) ? -1 :
-					3;
-				if (down && theEvent.button.clicks == 2)
-					aBtnNum = (theEvent.button.button == SDL_BUTTON_LEFT) ? 2 : -2;
-
-				theApp->WriteDemoTimingBlock();
-				theApp->mDemoBuffer.WriteNumBits(1, 1);
-				theApp->mDemoBuffer.WriteNumBits(1, 1);
-				theApp->mDemoBuffer.WriteNumBits(down ? 1 : 0, 1);
-				theApp->mDemoBuffer.WriteNumBits(aBtnNum, 3);
-			}
-
-			if (!theApp->mMouseIn)
-			{
-				theApp->WriteDemoTimingBlock();
-				theApp->mDemoBuffer.WriteNumBits(0, 1);
-				theApp->mDemoBuffer.WriteNumBits(DEMO_MOUSE_ENTER, 5);
-			}
-			break;
-		}
-
-		case SDL_EVENT_MOUSE_WHEEL:
-			theApp->WriteDemoTimingBlock();
-			theApp->mDemoBuffer.WriteNumBits(0, 1);
-			theApp->mDemoBuffer.WriteNumBits(DEMO_MOUSE_WHEEL, 5);
-			theApp->mDemoBuffer.WriteNumBits(std::clamp(theEvent.wheel.integer_y, -128, 127), 8);
-			break;
-
-		case SDL_EVENT_KEY_DOWN:
-		{
-			if (theApp->mAllowAltEnter &&
-				!theEvent.key.repeat &&
-				(theEvent.key.key == SDLK_RETURN || theEvent.key.key == SDLK_KP_ENTER) &&
-				(theEvent.key.mod & SDL_KMOD_ALT))
-				break; // screen-mode toggle, not delivered to the widget manager
-
-			theApp->WriteDemoTimingBlock();
-			theApp->mDemoBuffer.WriteNumBits(0, 1);
-			theApp->mDemoBuffer.WriteNumBits(DEMO_KEY_DOWN, 5);
-			theApp->mDemoBuffer.WriteNumBits(static_cast<int>(SDLKeyToKeyCode(theEvent.key.key)), 8);
-
-			char aChar = 0;
-			if (SDLSynthesizeAsciiCharFromKeyDown(theEvent.key, aChar))
-			{
-				theApp->WriteDemoTimingBlock();
-				theApp->mDemoBuffer.WriteNumBits(0, 1);
-				theApp->mDemoBuffer.WriteNumBits(DEMO_KEY_CHAR, 5);
-				theApp->mDemoBuffer.WriteNumBits(0, 1);
-				theApp->mDemoBuffer.WriteNumBits(aChar, 8);
-			}
-			break;
-		}
-
-		case SDL_EVENT_KEY_UP:
-			theApp->WriteDemoTimingBlock();
-			theApp->mDemoBuffer.WriteNumBits(0, 1);
-			theApp->mDemoBuffer.WriteNumBits(DEMO_KEY_UP, 5);
-			theApp->mDemoBuffer.WriteNumBits(static_cast<int>(SDLKeyToKeyCode(theEvent.key.key)), 8);
-			break;
-
-		case SDL_EVENT_TEXT_INPUT:
-			if (theEvent.text.text[0] != 0) // delivered via KeyText, so record the whole UTF-8 string
-			{
-				theApp->WriteDemoTimingBlock();
-				theApp->mDemoBuffer.WriteNumBits(0, 1);
-				theApp->mDemoBuffer.WriteNumBits(DEMO_KEY_TEXT, 5);
-				theApp->mDemoBuffer.WriteString(theEvent.text.text);
-			}
-			break;
 	}
+}
+
+class Gamepad
+{
+public:
+	void OpenFirst()
+	{
+		int aCount = 0;
+		SDL_JoystickID* aPads = SDL_GetGamepads(&aCount);
+		if (aPads != nullptr)
+		{
+			for (int i = 0; i < aCount && !mPad; ++i)
+				Open(aPads[i]);
+			SDL_free(aPads);
+		}
+	}
+
+	void Close()
+	{
+		mPad.reset();
+		mId = 0;
+		mLeftSources = 0;
+		mRightSources = 0;
+	}
+
+	void Reset(SexyAppBase* theApp)
+	{
+		const int aX = static_cast<int>(theApp->mGameCursorX);
+		const int aY = static_cast<int>(theApp->mGameCursorY);
+		if (std::exchange(mLeftSources, 0) != 0)
+			ReleaseMouseButton(theApp, aX, aY, 1);
+		if (std::exchange(mRightSources, 0) != 0)
+			ReleaseMouseButton(theApp, aX, aY, -1);
+		theApp->SetGamepadCursorActive(false);
+	}
+
+	void HandleEvent(SexyAppBase* theApp, const SDL_Event& theEvent)
+	{
+		switch (theEvent.type)
+		{
+			case SDL_EVENT_GAMEPAD_ADDED:
+				if (!mPad)
+					Open(theEvent.gdevice.which);
+				break;
+
+			case SDL_EVENT_GAMEPAD_REMOVED:
+				if (mPad && theEvent.gdevice.which == mId)
+				{
+					Reset(theApp);
+					Close();
+					OpenFirst();
+				}
+				break;
+
+			case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+				if (!mPad || theEvent.gaxis.which != mId)
+					break;
+
+				if (theEvent.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)
+				{
+					const Sint16 aValue = theEvent.gaxis.value;
+					const bool aHeld = (mLeftSources & SOURCE_TRIGGER) != 0;
+					const bool aDown = aHeld ? aValue >= kTriggerReleaseThreshold : aValue > kTriggerPressThreshold;
+					if (aDown != aHeld)
+						SetButtonSource(theApp, mLeftSources, SOURCE_TRIGGER, 1, aDown);
+					break;
+				}
+
+				if (!theApp->mGamepadCursorActive &&
+					(theEvent.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX || theEvent.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY))
+				{
+					const float aX = static_cast<float>(SDL_GetGamepadAxis(mPad.get(), SDL_GAMEPAD_AXIS_LEFTX)) / 32767.0f;
+					const float aY = static_cast<float>(SDL_GetGamepadAxis(mPad.get(), SDL_GAMEPAD_AXIS_LEFTY)) / 32767.0f;
+					if (std::sqrt(aX * aX + aY * aY) >= kStickActivate)
+						Activate(theApp);
+				}
+				break;
+
+			case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+			case SDL_EVENT_GAMEPAD_BUTTON_UP:
+			{
+				if (!mPad || theEvent.gbutton.which != mId)
+					break;
+
+				const bool aDown = theEvent.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+				switch (theEvent.gbutton.button)
+				{
+					case SDL_GAMEPAD_BUTTON_SOUTH:
+						SetButtonSource(theApp, mLeftSources, SOURCE_SOUTH, 1, aDown);
+						break;
+					case SDL_GAMEPAD_BUTTON_EAST:
+						SetButtonSource(theApp, mRightSources, SOURCE_EAST, -1, aDown);
+						break;
+					case SDL_GAMEPAD_BUTTON_WEST:
+						SetButtonSource(theApp, mRightSources, SOURCE_WEST, -1, aDown);
+						break;
+					case SDL_GAMEPAD_BUTTON_DPAD_UP:
+					case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+					case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+					case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
+						if (aDown)
+							Activate(theApp);
+						break;
+					case SDL_GAMEPAD_BUTTON_START:
+					case SDL_GAMEPAD_BUTTON_BACK:
+						DispatchKey(theApp, KEYCODE_ESCAPE, aDown);
+						break;
+					case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:
+					case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER:
+						if (aDown)
+							DispatchMouseWheel(theApp, theEvent.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ? 1 : -1);
+						break;
+					default:
+						break;
+				}
+				break;
+			}
+		}
+	}
+
+	void Update(SexyAppBase* theApp)
+	{
+		if (!mPad || !theApp->mGamepadCursorActive || !theApp->mActive || theApp->mPlayingDemoBuffer)
+			return;
+
+		const uint64_t aNow = SDL_GetTicksNS();
+		const float aDt = std::min(static_cast<float>(aNow - mLastMoveTickNS) * 1e-9f, 0.05f);
+		mLastMoveTickNS = aNow;
+		if (aDt <= 0.0f)
+			return;
+
+		SDL_Gamepad* aPad = mPad.get();
+		const float aStickX = static_cast<float>(SDL_GetGamepadAxis(aPad, SDL_GAMEPAD_AXIS_LEFTX)) / 32767.0f;
+		const float aStickY = static_cast<float>(SDL_GetGamepadAxis(aPad, SDL_GAMEPAD_AXIS_LEFTY)) / 32767.0f;
+		float aDirX = 0.0f, aDirY = 0.0f, aMag = 0.0f;
+		const float aRawMag = std::sqrt(aStickX * aStickX + aStickY * aStickY);
+		if (aRawMag >= kStickDeadzone)
+		{
+			aDirX = aStickX / aRawMag;
+			aDirY = aStickY / aRawMag;
+			aMag = std::min(1.0f, (aRawMag - kStickDeadzone) / (1.0f - kStickDeadzone));
+		}
+
+		const float aDPadX = static_cast<float>(SDL_GetGamepadButton(aPad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) -
+			static_cast<float>(SDL_GetGamepadButton(aPad, SDL_GAMEPAD_BUTTON_DPAD_LEFT));
+		const float aDPadY = static_cast<float>(SDL_GetGamepadButton(aPad, SDL_GAMEPAD_BUTTON_DPAD_DOWN)) -
+			static_cast<float>(SDL_GetGamepadButton(aPad, SDL_GAMEPAD_BUTTON_DPAD_UP));
+		if (aDPadX != 0.0f || aDPadY != 0.0f)
+		{
+			constexpr float kDiag = 0.70710678f;
+			const float aScale = (aDPadX != 0.0f && aDPadY != 0.0f) ? kDiag : 1.0f;
+			aDirX = aDPadX * aScale;
+			aDirY = aDPadY * aScale;
+			aMag = kDPadMagnitude;
+		}
+
+		if (aMag <= 0.0f)
+			return;
+
+		theApp->mLastUserInputTick = theApp->mLastTimerTime;
+
+		float aSpeed = kCursorMinSpeed + (kCursorMaxSpeed - kCursorMinSpeed) * aMag * aMag;
+		if (SDL_GetGamepadAxis(aPad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > kPrecisionThreshold)
+			aSpeed *= kPrecisionScale;
+
+		const float aNewX = std::clamp(theApp->mGameCursorX + aDirX * aSpeed * aDt, 0.0f, static_cast<float>(theApp->mWidth - 1));
+		const float aNewY = std::clamp(theApp->mGameCursorY + aDirY * aSpeed * aDt, 0.0f, static_cast<float>(theApp->mHeight - 1));
+		const int aIntX = static_cast<int>(aNewX), aIntY = static_cast<int>(aNewY);
+		theApp->MoveGameCursor(aNewX, aNewY);
+		if (aIntX != theApp->mWidgetManager->mLastMouseX || aIntY != theApp->mWidgetManager->mLastMouseY)
+			DispatchMouseMove(theApp, aIntX, aIntY);
+	}
+
+private:
+	struct Deleter
+	{
+		void operator()(SDL_Gamepad* thePad) const { SDL_CloseGamepad(thePad); }
+	};
+
+	static constexpr uint8_t SOURCE_SOUTH = 1 << 0;
+	static constexpr uint8_t SOURCE_TRIGGER = 1 << 1;
+	static constexpr uint8_t SOURCE_EAST = 1 << 0;
+	static constexpr uint8_t SOURCE_WEST = 1 << 1;
+
+	std::unique_ptr<SDL_Gamepad, Deleter> mPad;
+	SDL_JoystickID mId = 0;
+	uint8_t mLeftSources = 0;
+	uint8_t mRightSources = 0;
+	uint64_t mLastMoveTickNS = 0;
+
+	void Open(SDL_JoystickID theId)
+	{
+		mPad.reset(SDL_OpenGamepad(theId));
+		mId = mPad ? SDL_GetGamepadID(mPad.get()) : 0;
+	}
+
+	void Activate(SexyAppBase* theApp)
+	{
+		if (!theApp->mGamepadCursorActive)
+		{
+			mLastMoveTickNS = SDL_GetTicksNS();
+			theApp->SetGamepadCursorActive(true);
+		}
+	}
+
+	void SetButtonSource(SexyAppBase* theApp, uint8_t& theSources, uint8_t theSource, int theBtn, bool theDown)
+	{
+		const uint8_t aPrev = theSources;
+		theSources = theDown ? static_cast<uint8_t>(theSources | theSource) : static_cast<uint8_t>(theSources & ~theSource);
+		if ((aPrev != 0) == (theSources != 0))
+			return;
+
+		if (theDown)
+			Activate(theApp);
+		DispatchMouseButton(theApp, static_cast<int>(theApp->mGameCursorX), static_cast<int>(theApp->mGameCursorY), theBtn, theDown);
+	}
+};
+
+Gamepad gGamepad;
+SDL_Keycode gSwallowedShortcut = SDLK_UNKNOWN;
+bool gSwallowShortcutText = false;
+
+}
+
+void SexyAppBase::InitInput()
+{
+	SDL_Init(SDL_INIT_EVENTS | SDL_INIT_GAMEPAD);
+	mGameCursorX = mWidth * 0.5f;
+	mGameCursorY = mHeight * 0.5f;
+	EnforceCursor();
+	gGamepad.OpenFirst();
+}
+
+void SexyAppBase::CloseInput()
+{
+	gGamepad.Close();
 }
 
 bool SexyAppBase::StartTextInput([[maybe_unused]] std::string& theInput)
@@ -533,21 +823,15 @@ void SexyAppBase::SetTextInputRect(const Rect& theRect)
 
 bool SexyAppBase::ProcessDeferredMessages()
 {
+	gGamepad.Update(this);
+
 #ifdef __EMSCRIPTEN__
 	if (!mPlayingDemoBuffer)
 	{
 		int aPendingKey = WasmPopSoftKeyboardKey();
 		if (aPendingKey != 0)
 		{
-			if ((mRecordingDemoBuffer) && (!mShutdown))
-			{
-				WriteDemoTimingBlock();
-				mDemoBuffer.WriteNumBits(0, 1);
-				mDemoBuffer.WriteNumBits(DEMO_KEY_DOWN, 5);
-				mDemoBuffer.WriteNumBits(aPendingKey, 8);
-			}
-			mLastUserInputTick = mLastTimerTime;
-			mWidgetManager->KeyDown(static_cast<KeyCode>(aPendingKey));
+			DispatchKey(this, static_cast<KeyCode>(aPendingKey), true);
 			return WasmHasSoftKeyboardEvents() || SDL_HasEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
 		}
 
@@ -562,15 +846,7 @@ bool SexyAppBase::ProcessDeferredMessages()
 			}
 			while (aPendingChar != 0);
 
-			if ((mRecordingDemoBuffer) && (!mShutdown))
-			{
-				WriteDemoTimingBlock();
-				mDemoBuffer.WriteNumBits(0, 1);
-				mDemoBuffer.WriteNumBits(DEMO_KEY_TEXT, 5);
-				mDemoBuffer.WriteString(aPendingText);
-			}
-			mLastUserInputTick = mLastTimerTime;
-			mWidgetManager->KeyText(aPendingText);
+			DispatchKeyText(this, aPendingText);
 			return WasmHasSoftKeyboardEvents() || SDL_HasEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
 		}
 	}
@@ -585,7 +861,7 @@ bool SexyAppBase::ProcessDeferredMessages()
 	if (SDL_PollEvent(&event))
 	{
 		if ((mRecordingDemoBuffer) && (!mShutdown))
-			RecordDemoEvent(this, event);
+			RecordDemoWindowEvent(this, event);
 
 		if (mPlayingDemoBuffer)
 		{
@@ -612,14 +888,16 @@ bool SexyAppBase::ProcessDeferredMessages()
 					break;
 
 				case SDL_EVENT_KEY_DOWN:
-					if (mAllowAltEnter &&
-						!event.key.repeat &&
-						(event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) &&
-						(event.key.mod & SDL_KMOD_ALT))
+					if (IsAltEnterShortcut(this, event.key))
 					{
 						mIsWindowed = IsFullscreen();
 						SetFullscreen(!mIsWindowed);
 						mHasPendingDraw = true;
+						break;
+					}
+					if (IsCursorToggleShortcut(event.key))
+					{
+						ToggleDemoCursor();
 						break;
 					}
 					if (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI | SDL_KMOD_ALT))
@@ -708,6 +986,12 @@ bool SexyAppBase::ProcessDeferredMessages()
 			case SDL_EVENT_WINDOW_FOCUS_LOST:
 				mActive = event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
 				RehupFocus();
+				if (!mActive)
+				{
+					gSwallowedShortcut = SDLK_UNKNOWN;
+					gSwallowShortcutText = false;
+					gGamepad.Reset(this);
+				}
 				break;
 
 			case SDL_EVENT_WINDOW_MOUSE_ENTER:
@@ -718,7 +1002,13 @@ bool SexyAppBase::ProcessDeferredMessages()
 					int aX = static_cast<int>(x), aY = static_cast<int>(y);
 					mWidgetManager->RemapMouse(aX, aY);
 					mMouseIn = true;
-					mWidgetManager->MouseMove(aX, aY);
+					if (!mGamepadCursorActive)
+					{
+						MoveGameCursor(static_cast<float>(aX), static_cast<float>(aY));
+						if (IsGameCursorVisible())
+							RequestCursorRedraw();
+						mWidgetManager->MouseMove(aX, aY);
+					}
 					EnforceCursor();
 				}
 				break;
@@ -728,104 +1018,116 @@ bool SexyAppBase::ProcessDeferredMessages()
 				{
 					mWidgetManager->MouseExit(mWidgetManager->mLastMouseX, mWidgetManager->mLastMouseY);
 					mMouseIn = false;
+					if (UseGameDrawnCursor())
+						RequestCursorRedraw();
 					EnforceCursor();
 				}
 				break;
 
 			case SDL_EVENT_MOUSE_WHEEL:
-				mLastUserInputTick = mLastTimerTime;
-				mWidgetManager->MouseWheel(event.wheel.integer_y);
+				DispatchMouseWheel(this, event.wheel.integer_y);
 				break;
 
 			case SDL_EVENT_MOUSE_MOTION:
 			{
-				if (!mMouseIn)
-					mMouseIn = true;
+				if (event.motion.xrel != 0.0f || event.motion.yrel != 0.0f)
+					gGamepad.Reset(this);
+				if (mGamepadCursorActive)
+					break;
 
 				int x = static_cast<int>(event.motion.x);
 				int y = static_cast<int>(event.motion.y);
 				mWidgetManager->RemapMouse(x, y);
-
-				mLastUserInputTick = mLastTimerTime;
-
-				mWidgetManager->MouseMove(x, y);
+				MoveGameCursor(static_cast<float>(x), static_cast<float>(y));
+				DispatchMouseMove(this, x, y);
 				break;
 			}
 
 			case SDL_EVENT_MOUSE_BUTTON_DOWN:
 			{
-				if (!mMouseIn)
-					mMouseIn = true;
+				gGamepad.Reset(this);
 
 				int x = static_cast<int>(event.button.x);
 				int y = static_cast<int>(event.button.y);
 				mWidgetManager->RemapMouse(x, y);
+				MoveGameCursor(static_cast<float>(x), static_cast<float>(y));
 
-				mLastUserInputTick = mLastTimerTime;
-
-				mWidgetManager->MouseMove(x, y);
-				int btn =
+				int aBtn =
 					(event.button.button == SDL_BUTTON_LEFT) ? 1 :
 					(event.button.button == SDL_BUTTON_RIGHT) ? -1 :
 					3;
 				if (event.button.clicks == 2)
-					btn = (event.button.button == SDL_BUTTON_LEFT) ? 2 : -2;
-
-				mWidgetManager->MouseDown(x, y, btn);
+					aBtn = (event.button.button == SDL_BUTTON_LEFT) ? 2 : -2;
+				DispatchMouseButton(this, x, y, aBtn, true);
 				break;
 			}
 
 			case SDL_EVENT_MOUSE_BUTTON_UP:
 			{
-				if (!mMouseIn)
-					mMouseIn = true;
-
 				int x = static_cast<int>(event.button.x);
 				int y = static_cast<int>(event.button.y);
 				mWidgetManager->RemapMouse(x, y);
+				MoveGameCursor(static_cast<float>(x), static_cast<float>(y));
 
-				mLastUserInputTick = mLastTimerTime;
-
-				mWidgetManager->MouseMove(x, y);
-				int btn =
+				int aBtn =
 					(event.button.button == SDL_BUTTON_LEFT) ? 1 :
 					(event.button.button == SDL_BUTTON_RIGHT) ? -1 :
 					3;
-
-				mWidgetManager->MouseUp(x, y, btn);
+				DispatchMouseButton(this, x, y, aBtn, false);
 				break;
 			}
 
 			case SDL_EVENT_KEY_DOWN:
 			{
-				mLastUserInputTick = mLastTimerTime;
-
-				if (mAllowAltEnter &&
-					!event.key.repeat &&
-					(event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) &&
-					(event.key.mod & SDL_KMOD_ALT))
+				if (event.key.key == gSwallowedShortcut)
+					break;
+				gSwallowShortcutText = false;
+				if (IsAltEnterShortcut(this, event.key))
 				{
 					SwitchScreenMode(IsFullscreen());
 					break;
 				}
+				if (IsCursorToggleShortcut(event.key))
+				{
+					gSwallowedShortcut = event.key.key;
+					gSwallowShortcutText = true;
+					ToggleGameDrawnCursor();
+					break;
+				}
 
-				mWidgetManager->KeyDown(SDLKeyToKeyCode(event.key.key));
+				DispatchKey(this, SDLKeyToKeyCode(event.key.key), true);
 
-				char aSynthesizedChar = 0;
-				if (SDLSynthesizeAsciiCharFromKeyDown(event.key, aSynthesizedChar))
-					mWidgetManager->KeyChar(aSynthesizedChar);
-
+				char aChar = 0;
+				if (SDLSynthesizeAsciiCharFromKeyDown(event.key, aChar))
+					DispatchKeyChar(this, aChar);
 				break;
 			}
 
 			case SDL_EVENT_KEY_UP:
-				mLastUserInputTick = mLastTimerTime;
-				mWidgetManager->KeyUp(SDLKeyToKeyCode(event.key.key));
+				if (event.key.key == gSwallowedShortcut)
+				{
+					gSwallowedShortcut = SDLK_UNKNOWN;
+					gSwallowShortcutText = false;
+					break;
+				}
+				DispatchKey(this, SDLKeyToKeyCode(event.key.key), false);
 				break;
 
 			case SDL_EVENT_TEXT_INPUT:
-				mLastUserInputTick = mLastTimerTime;
-				mWidgetManager->KeyText(std::string_view(event.text.text));
+				if (gSwallowShortcutText)
+				{
+					gSwallowShortcutText = false;
+					break;
+				}
+				DispatchKeyText(this, event.text.text);
+				break;
+
+			case SDL_EVENT_GAMEPAD_ADDED:
+			case SDL_EVENT_GAMEPAD_REMOVED:
+			case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+			case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+			case SDL_EVENT_GAMEPAD_BUTTON_UP:
+				gGamepad.HandleEvent(this, event);
 				break;
 		}
 	}

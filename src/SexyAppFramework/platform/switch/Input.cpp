@@ -51,6 +51,10 @@ void SexyAppBase::InitInput()
 		mMouseIn = true;
 }
 
+void SexyAppBase::CloseInput()
+{
+}
+
 bool SexyAppBase::StartTextInput(std::string& theInput)
 {
 	char buf[512] = {0};
